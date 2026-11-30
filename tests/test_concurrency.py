@@ -39,7 +39,7 @@ class CountingOrigin:
 
 
 @contextlib.asynccontextmanager
-async def concurrency_stack(tmp_path, *, rate=0, delay=0.0):
+async def concurrency_stack(tmp_path, *, rate=0, delay=0.0, budget=4 * 1024 * 1024):
     sample = build_sample(
         tmp_path / "data",
         {
@@ -55,7 +55,7 @@ async def concurrency_stack(tmp_path, *, rate=0, delay=0.0):
     counting = CountingOrigin(inner)
     origin = RunningServer(counting, free_port())
     await origin.start()
-    api = make_api_server(sample, origin.base_url, free_port(), budget=4 * 1024 * 1024)
+    api = make_api_server(sample, origin.base_url, free_port(), budget=budget)
     await api.server.start()
     try:
         yield sample, api, counting
@@ -167,3 +167,47 @@ async def test_waiters_after_completion_start_a_new_fetch(tmp_path):
             second = await client.get("/restore-points/rp/blocks/0")
         assert first.status_code == second.status_code == 200
         assert counting.counts["/restore-points/rp/blocks/0"] == 2
+
+
+async def test_overlapping_slow_near_check_shares_settled_success(tmp_path):
+    """Budget for exactly one block: a request still checking a missing near
+    block after another request already fetched and settled must share that
+    result, not start a second fetch and fail with 507."""
+    import threading
+    import time
+
+    async with concurrency_stack(
+        tmp_path, budget=256 * 1024
+    ) as (sample, api, counting):
+        service = api.runtime.service
+        real_read = service.near_store.read_verified
+        lock = threading.Lock()
+        call_count = 0
+
+        def delayed_first_call(restore_point, spec):
+            nonlocal call_count
+            with lock:
+                call_count += 1
+                mine = call_count
+            if mine == 1:
+                # Hold this request's near check past the other's whole fetch.
+                time.sleep(0.5)
+            return real_read(restore_point, spec)
+
+        service.near_store.read_verified = delayed_first_call  # type: ignore[method-assign]
+
+        async with api.client() as client:
+            slow = asyncio.create_task(client.get("/restore-points/rp/blocks/0"))
+            await asyncio.sleep(0.1)  # ensure the slow one entered first
+            fast = await client.get("/restore-points/rp/blocks/0")
+            slow_response = await slow
+
+        assert fast.status_code == 200
+        assert fast.content == sample.blocks[("rp", 0)]
+        assert slow_response.status_code == 200
+        assert slow_response.content == sample.blocks[("rp", 0)]
+        assert slow_response.headers["x-block-source"] == "origin"
+        # One origin fetch, one block charged; the slow request did not 507.
+        assert counting.counts["/restore-points/rp/blocks/0"] == 1
+        assert api.ledger.snapshot().used_bytes == 256 * 1024
+        assert api.ledger.snapshot().reserved_bytes == 0

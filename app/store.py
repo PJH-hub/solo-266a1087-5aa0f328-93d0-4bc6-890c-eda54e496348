@@ -8,11 +8,17 @@ Semantics implemented here:
 * The origin is consulted only after the egress ledger reserved the *whole*
   block.  If the balance cannot cover one full block the fetch is rejected
   before any bytes leave the box; near-store reads are unaffected.
-* Concurrent requests for the same (restore point, block) share one in-flight
-  origin fetch.  The fetch is not tied to the request that started it, so a
-  disconnecting client cannot cancel it and the remaining waiters still get
-  the result.  The origin bytes are paid for once per fetch, which is why
-  waiters do not need their own reservation.
+* Requests that overlap in time share origin fetches.  A request records the
+  fetch state for its block as it enters the endpoint, *before* reading the
+  near store.  If its near block turns out to be missing or invalid, it joins
+  the first origin fetch it encountered between entering and finishing its
+  near check -- even when that fetch has already settled -- and receives the
+  same block or the same error.  The origin bytes are paid for once per fetch,
+  which is why these waiters do not need their own reservation.  A request
+  that enters *after* that fetch settled is not part of the window and starts
+  or joins a new fetch under the normal budget rules.  The fetch is not tied
+  to the request that started it, so a disconnecting client cannot cancel it
+  and the remaining waiters still get the result.
 * A short origin body is rejected, the bytes that did arrive are charged, and
   the rest of the reservation is refunded.
 * A complete body with the wrong digest is rejected, every byte read is
@@ -110,45 +116,110 @@ class NearStore:
         return data
 
 
-class SingleFlight:
-    """Runs at most one task per key, shared by every concurrent caller.
+@dataclass
+class FetchGate:
+    """A request's registration in a block's single-flight window.
 
-    A finished task is removed immediately so a later request starts a fresh
-    fetch (there is no result cache, only in-flight de-duplication).  Tasks are
-    owned by this table, not by any request task, therefore caller
-    cancellation does not cancel the fetch.  Fetch exceptions are consumed by
-    the done-callback so an abandoned fetch does not produce "exception was
-    never retrieved" noise.
+    A request holds a gate from the moment it enters ``get_block`` until its
+    near-store check finishes.  If a fetch is already running at entry the gate
+    points at it; otherwise the gate is parked and the *first* fetch created
+    for that block afterwards is attached to it.  The gate keeps the task
+    reference, so a fetch that settles while the near check is still running
+    can still be awaited for its exact outcome.
+    """
+
+    task: asyncio.Task[BlockPayload] | None = None
+
+
+class SingleFlight:
+    """Runs at most one origin fetch per key, shared by concurrent callers.
+
+    Deduplication is scoped to a request's near-check window rather than only
+    to the instant a fetch happens to be running.  ``enter`` is called as the
+    request enters the endpoint; ``leave`` when its near check ends.  A gate
+    that is parked when no fetch is running is attached to the first fetch
+    created for the block, even if that fetch finishes before the request's
+    near check does.  A request that enters after the fetch settled does not
+    see it: the finished entry is removed and its gate is parked, so it starts
+    a fresh fetch under the normal budget rules.  Consequently the origin is
+    contacted and settled once per overlapping window, not once per waiter.
+
+    Tasks are owned by this table, not by any request task, therefore caller
+    cancellation does not cancel the fetch and the remaining waiters still get
+    the result.  Exceptions are consumed by the done-callback so an abandoned
+    fetch does not produce "exception was never retrieved" noise.
     """
 
     def __init__(self) -> None:
-        self._tasks: dict[tuple[str, int], asyncio.Task[BlockPayload]] = {}
+        self._entries: dict[tuple[str, int], asyncio.Task[BlockPayload]] = {}
+        self._pending: dict[tuple[str, int], list[FetchGate]] = {}
 
     def __len__(self) -> int:
-        return len(self._tasks)
+        return sum(1 for task in self._entries.values() if not task.done())
 
-    def get_or_create(
+    def enter(self, key: tuple[str, int]) -> FetchGate:
+        """Register interest in the fetch for ``key`` at request entry."""
+        gate = FetchGate()
+        task = self._entries.get(key)
+        if task is not None and not task.done():
+            # A fetch was already under way when we entered: that is the one
+            # we share, even if it settles during our near check.
+            gate.task = task
+        else:
+            # No live fetch yet; take the first one started while we verify.
+            self._pending.setdefault(key, []).append(gate)
+        return gate
+
+    def leave(self, key: tuple[str, int], gate: FetchGate) -> None:
+        """Deregister a gate whose request is done waiting (e.g. near hit)."""
+        waiting = self._pending.get(key)
+        if waiting is None:
+            return
+        try:
+            waiting.remove(gate)
+        except ValueError:
+            pass
+        else:
+            if not waiting:
+                del self._pending[key]
+
+    def acquire(
         self,
         key: tuple[str, int],
-        coro_factory: Callable[[], "asyncio.Future[BlockPayload] | asyncio.coroutines.Coroutine"],
-    ) -> tuple[asyncio.Task[BlockPayload], bool]:
-        task = self._tasks.get(key)
+        coro_factory: Callable[
+            [], "asyncio.Future[BlockPayload] | asyncio.coroutines.Coroutine"
+        ],
+    ) -> asyncio.Task[BlockPayload]:
+        """Return a live fetch for ``key``, starting one only if necessary.
+
+        A running fetch is joined (normal budget rules already paid for it);
+        otherwise a new one is created.  Every parked gate for the key is
+        attached to the fetch that is created, so it is the first such request
+        that gets to share the outcome.
+        """
+        task = self._entries.get(key)
         if task is not None and not task.done():
-            return task, False
+            return task
 
         task = asyncio.ensure_future(coro_factory())
         task.set_name(f"origin-fetch:{key[0]}:{key[1]}")
-        self._tasks[key] = task
+        self._entries[key] = task
+
+        for gate in self._pending.pop(key, []):
+            gate.task = task
 
         def _finished(finished: asyncio.Task[BlockPayload]) -> None:
-            if self._tasks.get(key) is finished:
-                del self._tasks[key]
+            # Drop the entry as soon as it settles: requests that entered
+            # before this point already hold the task through their gate,
+            # while later arrivals must start a new fetch.
+            if self._entries.get(key) is finished:
+                del self._entries[key]
             if not finished.cancelled():
                 # Consume the result; waiters get it independently.
                 finished.exception()
 
         task.add_done_callback(_finished)
-        return task, True
+        return task
 
 
 class OriginClient:
@@ -285,20 +356,44 @@ class RestoreService:
         return len(self._single_flight)
 
     async def get_block(self, restore_point: str, spec: BlockSpec) -> BlockPayload:
-        near_body = await asyncio.to_thread(
-            self.near_store.read_verified, restore_point, spec
-        )
+        # Register interest in this block's origin fetch *before* reading the
+        # near store.  A same-block fetch that starts while the near copy is
+        # being verified is thereby "encountered": if the near copy turns out
+        # to be missing or invalid we share that fetch's outcome, including
+        # one that has already settled.  A request arriving only after the
+        # fetch settled finds no entry and starts a new fetch under the normal
+        # budget rules.
+        key = (restore_point, spec.index)
+        gate = self._single_flight.enter(key)
+        try:
+            near_body = await asyncio.to_thread(
+                self.near_store.read_verified, restore_point, spec
+            )
+        except BaseException:
+            self._single_flight.leave(key, gate)
+            raise
         if near_body is not None:
+            # Verified near block wins and needs no fetch; other requests
+            # must not keep parking gates on our behalf.
+            self._single_flight.leave(key, gate)
             return BlockPayload(body=near_body, source="near")
         return BlockPayload(
-            body=await self._fetch_shared(restore_point, spec), source="origin"
+            body=await self._fetch_shared(restore_point, spec, gate), source="origin"
         )
 
-    async def _fetch_shared(self, restore_point: str, spec: BlockSpec) -> bytes:
-        task, _created = self._single_flight.get_or_create(
-            (restore_point, spec.index),
-            lambda: self._origin_fetch(restore_point, spec),
-        )
+    async def _fetch_shared(
+        self, restore_point: str, spec: BlockSpec, gate: FetchGate
+    ) -> bytes:
+        task = gate.task
+        if task is None:
+            # Either we were the first to need a fetch, or no fetch existed
+            # while we verified the near copy.  Start one (or join a live one)
+            # under the normal budget rules; every gate parked for this block
+            # is attached to it.
+            task = self._single_flight.acquire(
+                (restore_point, spec.index),
+                coro_factory=lambda: self._origin_fetch(restore_point, spec),
+            )
         # The shared task owns the origin connection.  Shielding it means a
         # cancelled waiter (client disconnected) only abandons its own await;
         # the fetch keeps running and every other waiter still gets the block.
