@@ -1,0 +1,62 @@
+services:
+  origin:
+    build: .
+    command:
+      - uvicorn
+      - offsite.main:create_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "9000"
+      - --workers
+      - "1"
+    environment:
+      GSB_MANIFEST_PATH: /data/manifest.json
+      GSB_ORIGIN_ROOT: /data/origin
+      # Enable to let operators rehearse truncated/corrupt upstream data:
+      # GSB_ORIGIN_ALLOW_FAULTS: "1"
+      # Applies to every block request, e.g. "truncate:1000" or "corrupt":
+      # GSB_ORIGIN_FAULT: "truncate:1000"
+    volumes:
+      - ./data:/data:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/healthz').status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    expose:
+      - "9000"
+
+  restore-api:
+    build: .
+    depends_on:
+      origin:
+        condition: service_healthy
+    environment:
+      GSB_MANIFEST_PATH: /data/manifest.json
+      GSB_NEAR_ROOT: /data/local
+      GSB_ORIGIN_BASE_URL: http://origin:9000
+      # Shared egress quota for this restore run, in bytes.
+      GSB_ORIGIN_BUDGET_BYTES: "1048576"
+      GSB_ORIGIN_TIMEOUT_SECONDS: "30"
+    volumes:
+      - ./data:/data:ro
+    ports:
+      - "8000:8000"
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      # The budget lives in process memory: keep exactly one worker so every
+      # request shares one ledger. Scale out only with an external ledger.
+      - --workers
+      - "1"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz').status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10

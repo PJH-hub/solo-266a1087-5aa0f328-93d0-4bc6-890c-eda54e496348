@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "restore_points": [
+    {
+      "id": "rp-daily-2026-11-29",
+      "description": "Daily full backup, 2026-11-29",
+      "blocks": [
+        {
+          "index": 0,
+          "length": 4096,
+          "sha256": "8870355cdfb9374a033379813893a629b08f6bf55afa032ff5ae5860df716bb3",
+          "file": "000000.blk"
+        },
+        {
+          "index": 1,
+          "length": 4096,
+          "sha256": "79dd9752fc962789a088fce66d5b027a2077fba79bd20d0fe3584defbc4846ed",
+          "file": "000001.blk"
+        },
+        {
+          "index": 2,
+          "length": 4096,
+          "sha256": "2a142dc4cb292bf5e8c468d47f1ebe243d998431bea6bb445bbf99e9bb1dfe72",
+          "file": "000002.blk"
+        },
+        {
+          "index": 3,
+          "length": 4096,
+          "sha256": "fa56c05342ab21b1134a324419127b0a5533462d9488e30ae838d38ffde5e42c",
+          "file": "000003.blk"
+        },
+        {
+          "index": 4,
+          "length": 4096,
+          "sha256": "596ed962874998f6db82af23e817db9351991c298716aefdbc99f86a1a44e05c",
+          "file": "000004.blk"
+        },
+        {
+          "index": 5,
+          "length": 4096,
+          "sha256": "563ff4824340a62b69689c542faf65bab8b1da91e2de8ac8969f095c9f09689a",
+          "file": "000005.blk"
+        },
+        {
+          "index": 6,
+          "length": 4096,
+          "sha256": "f23d587ed8bc7a6e0d79f7ea4a49a82a38439ac6cdf53beaca0f33beaf01da9b",
+          "file": "000006.blk"
+        },
+        {
+          "index": 7,
+          "length": 4096,
+          "sha256": "0413a0077fd1c048597ef178fbb8be818c88fe862fb20c406c08a13a96b529e0",
+          "file": "000007.blk"
+        }
+      ]
+    },
+    {
+      "id": "rp-weekly-2026-11-24",
+      "description": "Weekly archive, week 48",
+      "blocks": [
+        {
+          "index": 0,
+          "length": 8192,
+          "sha256": "71646d0aad9b219c0dacc1f03150fc7dc74a6e008a694396a60ec5e03dead413",
+          "file": "000000.blk"
+        },
+        {
+          "index": 1,
+          "length": 8192,
+          "sha256": "b16e754dae6d425c403942868afd02a2f14879263219727f2a88a4c24b4ca1be",
+          "file": "000001.blk"
+        },
+        {
+          "index": 2,
+          "length": 8192,
+          "sha256": "6b149e69e872f1422d4eda9d85408ec608aee5fd6b6dcb53ad9825d00d2f2f26",
+          "file": "000002.blk"
+        },
+        {
+          "index": 3,
+          "length": 8192,
+          "sha256": "14ccd237c52b0950bda980d077d3a29f4abd6854aad232d87f479f1e6dc9e744",
+          "file": "000003.blk"
+        },
+        {
+          "index": 4,
+          "length": 8192,
+          "sha256": "3a4856cbe948271df47bbe3e04562cc08c1dfaaad8f37ff816cd09745cb50c85",
+          "file": "000004.blk"
+        }
+      ]
+    }
+  ]
+}
